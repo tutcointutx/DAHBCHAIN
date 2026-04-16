@@ -1,0 +1,99 @@
+use crate::types::{Address, Transaction};
+use crate::crypto::sign_tx;
+use k256::ecdsa::{SigningKey, VerifyingKey};
+
+pub mod instr {
+
+
+}
+
+    pub fn set(key: [u8;32], val: [u8;32]) -> Vec<u8> {
+        let mut v = Vec::with_capacity(1 + 32 + 32);
+        v.push(SET);
+        v.extend_from_slice(&key);
+        v.extend_from_slice(&val);
+        v
+    }
+
+    pub fn get(key: [u8;32]) -> Vec<u8> {
+        let mut v = Vec::with_capacity(1 + 32);
+        v.push(GET);
+        v.extend_from_slice(&key);
+        v
+    }
+
+    pub fn add(key: [u8;32], delta: u64) -> Vec<u8> {
+        let mut v = Vec::with_capacity(1 + 32 + 8);
+        v.push(ADD);
+        v.extend_from_slice(&key);
+        v.extend_from_slice(&delta.to_le_bytes());
+        v
+    }
+}
+
+/// Builder بسيط لتجميع برنامج + إنشاء Transaction موقّعة
+pub struct TxBuilder {
+    pub from: Address,
+    pub to: Address,
+    pub nonce: u64,
+    pub gas_limit: u64,
+    pub gas_price: u64,
+    pub program: Vec<u8>,
+}
+
+impl TxBuilder {
+    pub fn new(from: Address, to: Address) -> Self {
+        Self {
+            from,
+            to,
+            nonce: 0,
+            gas_limit: 100_000,
+            gas_price: 1,
+            program: Vec::new(),
+        }
+    }
+
+    pub fn nonce(mut self, n: u64) -> Self {
+        self.nonce = n;
+        self
+    }
+
+    pub fn gas(mut self, limit: u64, price: u64) -> Self {
+        self.gas_limit = limit;
+        self.gas_price = price;
+        self
+    }
+
+    pub fn push(mut self, bytes: &[u8]) -> Self {
+        self.program.extend_from_slice(bytes);
+        self
+    }
+
+    pub fn stop(mut self) -> Self {
+        self.program.push(instr::STOP);
+        self
+    }
+
+    pub fn build_and_sign(
+        self,
+        sk: &SigningKey,
+        pk: &VerifyingKey,
+        amount: u64,
+    ) -> Transaction {
+        let mut tx = Transaction {
+            from: self.from,
+            to: self.to,
+            amount,
+            nonce: self.nonce,
+            gas_limit: self.gas_limit,
+            gas_price: self.gas_price,
+            pubkey: pk.to_encoded_point(true).as_bytes().try_into().unwrap(),
+            signature: [0u8; 64],
+            data: self.program,
+        };
+
+        let sig = sign_tx(sk, &tx);
+        tx.signature = sig.to_bytes().into();
+        tx
+    }
+}

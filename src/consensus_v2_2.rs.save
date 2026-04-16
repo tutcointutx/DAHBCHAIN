@@ -1,0 +1,540 @@
+// src/consensus_v2_2.rs
+// DAHB BFT Consensus v2.2.2
+//
+// Fixes (Production-sane MVP):
+// ✅ height lifecycle fix (no halt after block 2)
+// ✅ proposer processes own proposal locally
+// ✅ count self vote locally (quorum reachable)
+// ✅ create height-state on demand (won't drop early votes)
+// ✅ stable block codec (block_to_json/json_to_block)
+// ✅ commit on ANY node when quorum precommit reached (no proposer privilege)
+// ✅ no Node::now_ts / no clone_for_commit / no node_stub
+
+use crate::block_builder::BlockBuilder;
+use crate::crypto::block_header_hash;
+use crate::node::Node;
+use crate::p2p::{send_msg, start_listener, P2PMsg};
+use crate::types::{Address, Block};
+
+// stable codec module (you already referenced this)
+use crate::block_codec::{block_to_json, json_to_block};
+
+use hex;
+use k256::ecdsa::{signature::Signer, Signature, SigningKey};
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+// --------------------------------------------------
+// CONFIG / TYPES
+// --------------------------------------------------
+
+#[derive(Clone)]
+pub struct Validator {
+    pub addr32: Address,
+    pub p2p: String,
+}
+
+#[derive(Clone)]
+pub struct ConsensusConfig {
+    pub p2p_bind: String,
+    pub me_p2p: String,
+    pub peers: Vec<String>,
+    pub validators: Vec<Validator>,
+    pub validator_key_file: String,
+}
+
+// Height-scoped state (one height = one consensus instance)
+#[derive(Default, Clone)]
+struct HeightState {
+    height: u64,
+    round: u64,
+
+    proposed_block: Option<Block>,
+    proposed_hash: Option<String>,
+
+    // locked on hash after prevote quorum
+    locked_hash: Option<String>,
+
+    // votes are stored as voter hex (0x..)
+    prevotes: HashSet<String>,
+    precommits: HashSet<String>,
+
+    committed: bool,
+}
+
+// --------------------------------------------------
+// BFT CORE
+// --------------------------------------------------
+
+pub struct Bft {
+    cfg: ConsensusConfig,
+    sk: SigningKey,
+    my_addr: Address,
+
+    // height -> state
+    heights: Mutex<HashMap<u64, HeightState>>,
+}
+
+// --------------------------------------------------
+// HELPERS
+// --------------------------------------------------
+
+fn now_ts() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn quorum(n: usize) -> usize {
+    (2 * n / 3) + 1
+}
+
+// deterministic proposer rotation
+fn proposer_index(height: u64, n: usize) -> usize {
+    if n == 0 {
+        0
+    } else {
+        ((height.saturating_sub(1)) as usize) % n
+    }
+}
+
+fn load_or_create_sk(path: &str) -> SigningKey {
+    if Path::new(path).exists() {
+        if let Ok(s) = fs::read_to_string(path) {
+            if let Ok(b) = hex::decode(s.trim()) {
+                if b.len() == 32 {
+                    if let Ok(sk) = SigningKey::from_slice(&b) {
+                        return sk;
+                    }
+                }
+            }
+        }
+    }
+    let sk = SigningKey::random(&mut rand_core::OsRng);
+    let _ = fs::write(path, hex::encode(sk.to_bytes()));
+    sk
+}
+
+fn addr_from_sk(sk: &SigningKey) -> Address {
+    let pk = sk.verifying_key().to_encoded_point(true);
+    Address::from_pubkey_sec1(pk.as_bytes()).expect("addr_from_sk")
+}
+
+fn sign_vote(sk: &SigningKey, h: u64, r: u64, bh: &str) -> String {
+    let msg = format!("DAHB|{h}|{r}|{bh}");
+    let sig: Signature = sk.sign(msg.as_bytes());
+    hex::encode(sig.to_bytes())
+}
+
+// --------------------------------------------------
+// INIT
+// --------------------------------------------------
+
+impl Bft {
+    pub fn new(cfg: ConsensusConfig) -> Arc<Self> {
+        let sk = load_or_create_sk(&cfg.validator_key_file);
+        let my_addr = addr_from_sk(&sk);
+
+        Arc::new(Self {
+            cfg,
+            sk,
+            my_addr,
+            heights: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn my_address(&self) -> Address {
+        self.my_addr
+    }
+    
+    
+    fn broadcast(&self, msg: &P2PMsg) {
+        for p in &self.cfg.peers {
+            if p == &self.cfg.me_p2p {
+                continue;
+            }
+            let _ = send_msg(p, msg);
+        }
+    }
+
+    fn is_validator(&self, addr_hex: &str) -> bool {
+        self.cfg
+            .validators
+            .iter()
+            .any(|v| v.addr32.to_hex0x() == addr_hex)
+    }
+
+    fn get_or_create_height_state<'a>(
+        &self,
+        heights: &'a mut HashMap<u64, HeightState>,
+        h: u64,
+    ) -> &'a mut HeightState {
+        heights.entry(h).or_insert_with(|| HeightState {
+            height: h,
+            ..Default::default()
+        })
+    }
+
+    // --------------------------------------------------
+    // APPLY: PREVOTE (from voter) -> maybe PRECOMMIT (self)
+    // --------------------------------------------------
+
+    fn apply_prevote(
+        &self,
+        h: u64,
+        r: u64,
+        bh: &str,
+        voter_hex: &str,
+    ) -> Option<P2PMsg> {
+        // record prevote
+        let mut heights = self.heights.lock().unwrap();
+        let st = self.get_or_create_height_state(&mut heights, h);
+
+        // accept only votes for the proposed hash in this MVP
+        if st.proposed_hash.as_deref() != Some(bh) {
+            return None;
+        }
+
+        st.round = r;
+        st.prevotes.insert(voter_hex.to_string());
+
+        let q = quorum(self.cfg.validators.len());
+        let should_lock = st.prevotes.len() >= q && st.locked_hash.is_none();
+
+        if should_lock {
+            st.locked_hash = Some(bh.to_string());
+
+            // produce self precommit (but caller decides broadcast)
+            let sig = sign_vote(&self.sk, h, r, bh);
+            return Some(P2PMsg::Precommit {
+                height: h,
+                round: r,
+                block_hash: bh.to_string(),
+                voter: self.my_addr.to_hex0x(),
+                sig_hex: sig,
+            });
+        }
+
+        None
+    }
+
+    // --------------------------------------------------
+    // APPLY: PRECOMMIT (from voter) -> maybe COMMIT (broadcast catch-up)
+    // --------------------------------------------------
+
+    fn apply_precommit_and_maybe_commit(
+        &self,
+        node: &Arc<Mutex<Node>>,
+        h: u64,
+        r: u64,
+        bh: &str,
+        voter_hex: &str,
+    ) -> Option<P2PMsg> {
+        let mut maybe_commit_msg: Option<P2PMsg> = None;
+        let mut maybe_block: Option<Block> = None;
+        let voters_snapshot: Vec<String>;
+
+        {
+            let mut heights = self.heights.lock().unwrap();
+            let st = self.get_or_create_height_state(&mut heights, h);
+
+            // must be locked on same hash
+            if st.locked_hash.as_deref() != Some(bh) {
+                return None;
+            }
+
+            st.round = r;
+            st.precommits.insert(voter_hex.to_string());
+
+            let q = quorum(self.cfg.validators.len());
+
+            // snapshot voters for commit msg (avoid borrow issues later)
+            voters_snapshot = st.precommits.iter().cloned().collect();
+
+            if st.precommits.len() >= q && !st.committed {
+                st.committed = true;
+
+                // take block for commit
+                if let Some(b) = st.proposed_block.take() {
+                    maybe_block = Some(b);
+                }
+            }
+        }
+
+        if let Some(block) = maybe_block {
+            // commit locally
+            {
+                let mut n = node.lock().unwrap();
+                n.commit_external_block(block.clone());
+            }
+
+            // broadcast Commit as catch-up helper (optional but useful)
+            maybe_commit_msg = Some(P2PMsg::Commit {
+                height: h,
+                round: r,
+                block_json: block_to_json(&block),
+                block_hash: bh.to_string(),
+                voters: voters_snapshot,
+            });
+        }
+
+        maybe_commit_msg
+    }
+
+    // --------------------------------------------------
+    // P2P HANDLER
+    // --------------------------------------------------
+
+    fn on_p2p(&self, node: Arc<Mutex<Node>>, _peer: String, msg: P2PMsg) {
+        match msg {
+            // ---------------- PROPOSE ----------------
+            P2PMsg::Propose {
+                height,
+                round,
+                block_json,
+                proposer,
+                block_hash,
+                ..
+            } => {
+                if !self.is_validator(&proposer) {
+                    return;
+                }
+
+                let block = match json_to_block(&block_json) {
+                    Ok(b) => b,
+                    Err(_) => return,
+                };
+
+                // store proposal if not already
+                {
+                    let mut heights = self.heights.lock().unwrap();
+                    let st = self.get_or_create_height_state(&mut heights, height);
+
+                    if st.proposed_block.is_some() {
+                        return;
+                    }
+
+                    st.round = round;
+                    st.proposed_block = Some(block);
+                    st.proposed_hash = Some(block_hash.clone());
+                }
+
+                // broadcast prevote from me
+                let my_voter = self.my_addr.to_hex0x();
+                let pv = P2PMsg::Prevote {
+                    height,
+                    round,
+                    block_hash: block_hash.clone(),
+                    voter: my_voter.clone(),
+                    sig_hex: sign_vote(&self.sk, height, round, &block_hash),
+                };
+
+                // apply my prevote locally too (self-vote)
+                let maybe_pc = self.apply_prevote(height, round, &block_hash, &my_voter);
+
+                self.broadcast(&pv);
+
+                // if prevote quorum reached, broadcast precommit and apply self precommit locally
+                if let Some(pc) = maybe_pc {
+                    // also apply my own precommit locally (so quorum can be reached)
+                    let maybe_commit =
+                        self.apply_precommit_and_maybe_commit(&node, height, round, &block_hash, &my_voter);
+
+                    self.broadcast(&pc);
+                    if let Some(c) = maybe_commit {
+                        self.broadcast(&c);
+                    }
+                }
+            }
+
+            // ---------------- PREVOTE ----------------
+            P2PMsg::Prevote {
+                height,
+                round,
+                block_hash,
+                voter,
+                ..
+            } => {
+                if !self.is_validator(&voter) {
+                    return;
+                }
+
+                let maybe_pc = self.apply_prevote(height, round, &block_hash, &voter);
+
+                // if we just locked, broadcast our precommit and apply self precommit locally
+                if let Some(pc) = maybe_pc {
+                    let my_voter = self.my_addr.to_hex0x();
+                    let maybe_commit =
+                        self.apply_precommit_and_maybe_commit(&node, height, round, &block_hash, &my_voter);
+
+                    self.broadcast(&pc);
+                    if let Some(c) = maybe_commit {
+                        self.broadcast(&c);
+                    }
+                }
+            }
+
+            // ---------------- PRECOMMIT ----------------
+            P2PMsg::Precommit {
+                height,
+                round,
+                block_hash,
+                voter,
+                ..
+            } => {
+                if !self.is_validator(&voter) {
+                    return;
+                }
+
+                let maybe_commit =
+                    self.apply_precommit_and_maybe_commit(&node, height, round, &block_hash, &voter);
+
+                if let Some(c) = maybe_commit {
+                    self.broadcast(&c);
+                }
+            }
+
+            // ---------------- COMMIT (catch-up) ----------------
+            P2PMsg::Commit {
+                height,
+                round: _,
+                block_json,
+                block_hash,
+                voters,
+            } => {
+                let q = quorum(self.cfg.validators.len());
+                let ok = voters
+                    .iter()
+                    .filter(|v| self.is_validator(v))
+                    .count()
+                    >= q;
+                if !ok {
+                    return;
+                }
+
+                // mark committed if not already
+                {
+                    let mut heights = self.heights.lock().unwrap();
+                    let st = self.get_or_create_height_state(&mut heights, height);
+                    if st.committed {
+                        return;
+                    }
+                    st.committed = true;
+                }
+
+                let block = match json_to_block(&block_json) {
+                    Ok(b) => b,
+                    Err(_) => return,
+                };
+
+                // hash sanity
+                let bh = block_header_hash(&block.header);
+                let bh_hex = format!("0x{}", hex::encode(bh));
+                if bh_hex != block_hash {
+                    return;
+                }
+
+                let mut n = node.lock().unwrap();
+                n.commit_external_block(block);
+            }
+
+            _ => {}
+        }
+    }
+
+    // --------------------------------------------------
+    // TICK (PROPOSER)
+    // --------------------------------------------------
+
+    pub fn tick(&self, node: &mut Node) {
+        // always progress from node state
+        let next_height = node.height().saturating_add(1);
+
+        // ensure height state exists (LIFECYCLE FIX)
+        {
+            let mut heights = self.heights.lock().unwrap();
+            let st = self.get_or_create_height_state(&mut heights, next_height);
+            // if already committed (shouldn't happen often), do nothing
+            if st.committed {
+                return;
+            }
+        }
+
+        if self.cfg.validators.is_empty() {
+            return;
+        }
+
+        let idx = proposer_index(next_height, self.cfg.validators.len());
+        let proposer_addr = self.cfg.validators[idx].addr32;
+
+        if proposer_addr != self.my_addr {
+            return;
+        }
+
+        // build block
+        let builder = BlockBuilder::new(1024);
+        let block = builder.build_block(
+            &node.state,
+            &node.txpool,
+            node.parent_hash(),
+            next_height,
+            now_ts(),
+            node.proposer_sk(),
+            node.proposer_pubkey().clone(),
+        );
+
+        let bh = block_header_hash(&block.header);
+        let bh_hex = format!("0x{}", hex::encode(bh));
+
+        // store proposal locally first (PROPOSER MUST HAVE IT)
+        {
+            let mut heights = self.heights.lock().unwrap();
+            let st = self.get_or_create_height_state(&mut heights, next_height);
+            if st.proposed_block.is_some() {
+                return;
+            }
+            st.round = 0;
+            st.proposed_block = Some(block.clone());
+            st.proposed_hash = Some(bh_hex.clone());
+        }
+
+        // broadcast propose
+        let propose = P2PMsg::Propose {
+            height: next_height,
+            round: 0,
+            block_json: block_to_json(&block),
+            proposer: self.my_addr.to_hex0x(),
+            sig_hex: sign_vote(&self.sk, next_height, 0, &bh_hex),
+            block_hash: bh_hex.clone(),
+        };
+        self.broadcast(&propose);
+
+        // proposer also prevotes (broadcast) + apply self prevote locally
+        let my_voter = self.my_addr.to_hex0x();
+        let prevote = P2PMsg::Prevote {
+            height: next_height,
+            round: 0,
+            block_hash: bh_hex.clone(),
+            voter: my_voter.clone(),
+            sig_hex: sign_vote(&self.sk, next_height, 0, &bh_hex),
+        };
+
+        // apply self prevote locally
+        let maybe_pc = self.apply_prevote(next_height, 0, &bh_hex, &my_voter);
+
+        self.broadcast(&prevote);
+
+        // if we immediately reach lock (rare but possible), broadcast precommit & maybe commit
+        if let Some(pc) = maybe_pc {
+            let maybe_commit =
+            // NOTE: If Node is not Clone, comment the line above and keep only broadcasts.
+
+            self.broadcast(&pc);
+        }
+    }
+}
